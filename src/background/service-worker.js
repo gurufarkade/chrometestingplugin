@@ -21,6 +21,7 @@ const CONTENT_FILES = [
 const MAIN_WORLD_FILES = ['src/content/page-hook.js'];
 const SKIP_ON_REPLAY = new Set(['note']);
 const MAX_RUNS_KEPT = 20;
+const DOWNLOAD_WAIT_MS = 10000; // how long a replay waits for a file download before calling the step failed
 
 const EMPTY_STATE = {
   status: STATUS.IDLE,
@@ -322,6 +323,60 @@ async function captureNow({ tabId, stepEventId = null, reason = 'step', runId = 
     scheduleSave();
   }
   return shot.id;
+}
+
+// ------------------------------------------------------------------ downloads
+
+/** Downloads seen by Chrome, newest last: { id, startedAt, filename, url, mime, state }. */
+const downloadsSeen = [];
+const DOWNLOAD_ACTIONS = new Set(['click', 'dblclick', 'submit', 'keypress', 'press', 'goto']);
+if (chrome.downloads?.onCreated) {
+  chrome.downloads.onCreated.addListener(async (item) => {
+    const d = { id: item.id, startedAt: Date.now(), filename: item.filename || '', url: item.finalUrl || item.url, mime: item.mime || '', state: item.state };
+    downloadsSeen.push(d);
+    if (downloadsSeen.length > 50) downloadsSeen.shift();
+    // While recording, remember which step triggered the download so replay can expect it.
+    await loadState();
+    if (state.status !== STATUS.RECORDING || !state.sessionId) return;
+    const steps = await db.getEvents(state.sessionId, { runId: null, kind: 'step' });
+    const trigger = [...steps].reverse().find((st) => DOWNLOAD_ACTIONS.has(st.action) && Date.now() - st.ts < 15000);
+    if (trigger) {
+      trigger.download = { url: d.url, mime: d.mime, filename: d.filename };
+      await db.putEvent(trigger);
+    }
+  });
+  chrome.downloads.onChanged.addListener((delta) => {
+    const d = downloadsSeen.find((x) => x.id === delta.id);
+    if (!d) return;
+    if (delta.filename?.current) d.filename = delta.filename.current;
+    if (delta.state?.current) d.state = delta.state.current;
+    if (delta.error?.current) d.error = delta.error.current;
+  });
+}
+
+const DOWNLOAD_WORDS = /\b(download|export|receipt|invoice|certificate|print|pdf|excel|xlsx|csv|attachment)\b/i;
+const stepLabel = (step) => step.target?.name || step.target?.text || step.target?.label || step.description || step.action;
+/** A control whose recorded text/attributes say it produces a file. */
+function looksLikeDownload(step) {
+  const t = step.target || {};
+  const hay = [t.name, t.text, t.label, t.title, t.href, t.attrs?.download != null ? 'download' : '', step.description, JSON.stringify(t.candidates || []).slice(0, 2000)].join(' ');
+  return DOWNLOAD_WORDS.test(hay) || /\.(pdf|xlsx?|csv|docx?|zip)(\?|$)/i.test(t.href || '');
+}
+
+const baseName = (p) => String(p || '').split(/[\/]/).pop();
+
+/**
+ * Wait up to `timeoutMs` for a download that started after `since` and let it finish.
+ * Returns { filename, state, bytes, error } or null when Chrome started no download.
+ */
+async function waitForDownload(since, timeoutMs = DOWNLOAD_WAIT_MS) {
+  const end = Date.now() + timeoutMs;
+  let d = null;
+  while (Date.now() < end && !(d = downloadsSeen.find((x) => x.startedAt >= since))) await sleep(250);
+  if (!d) return null;
+  while (Date.now() < end && d.state === 'in_progress') await sleep(250);
+  const [item] = await chrome.downloads.search({ id: d.id }).catch(() => []);
+  return { filename: baseName(item?.filename || d.filename) || baseName(d.url), state: item?.state || d.state, bytes: item?.bytesReceived ?? null, error: item?.error || d.error || null };
 }
 
 // ------------------------------------------------------------------ recording controls
@@ -773,6 +828,7 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
   // Run asynchronously; the popup/dashboard listen for progress broadcasts.
   currentRun = (async () => {
     let failed = false;
+    try {
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
       if (replayCancelled || (failed && !s.replayContinueOnFailure)) {
@@ -784,6 +840,7 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
       await pushStateToTab();
       const t0 = Date.now();
       const result = { stepId: step.id, index: i, action: step.action, status: 'passed' };
+      const mayDownload = DOWNLOAD_ACTIONS.has(step.action);
       const warnings = [];
       try {
         const res = await executeStep(step, tabId, s, { afterHover: steps[i - 1]?.action === 'hover' });
@@ -817,11 +874,38 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
           if (required.length) throw new Error(`Required result not shown: ${required.map((o) => `"${o.text}"`).join(', ')}`);
           if (outcomeCheck.missing.length) warnings.push(`Expected result not shown: ${outcomeCheck.missing.map((o) => `"${o.text}"`).join(', ')}`);
         }
+        if (step.download) {
+          // the recording saw this step download a file — the replay must too
+          const dl = await waitForDownload(t0);
+          if (!dl) throw new Error(`Expected file download (${baseName(step.download.filename) || 'file'}) did not start within ${DOWNLOAD_WAIT_MS / 1000}s`);
+          result.download = dl;
+          if (dl.state === 'interrupted') throw new Error(`Download ${dl.filename} failed: ${dl.error || 'interrupted'}`);
+          if (dl.state !== 'complete') warnings.push(`Download ${dl.filename} still in progress after ${DOWNLOAD_WAIT_MS / 1000}s`);
+        } else if (mayDownload && looksLikeDownload(step)) {
+          // Recorded before downloads were tracked (or the recording missed it): a "Download / Export /
+          // Receipt / Print" control gets up to 10s for its file instead of the run ending right away.
+          const dl = await waitForDownload(t0);
+          if (dl) {
+            result.download = dl;
+            if (dl.state === 'interrupted') throw new Error(`Download ${dl.filename} failed: ${dl.error || 'interrupted'}`);
+          } else warnings.push(`No file download seen within ${DOWNLOAD_WAIT_MS / 1000}s after "${stepLabel(step)}"`);
+        }
         if (s.replayWaitForNetworkIdle) await sendToTab(tabId, { type: 'replay:waitIdle', timeoutMs: 5000 }, 6000).catch(() => {});
       } catch (e) {
         result.status = 'failed';
         result.error = e.message || String(e);
-        failed = true;
+        // A click that downloads a file often leaves the page unchanged, so URL/result checks can
+        // fail. Before declaring failure, give Chrome up to 10s to start the download.
+        if (mayDownload && !step.download && !result.download) {
+          const dl = await waitForDownload(t0).catch(() => null);
+          if (dl && dl.state !== 'interrupted') {
+            result.status = 'passed';
+            result.download = dl;
+            warnings.push(`Treated as passed: file ${dl.filename} downloaded (${result.error})`);
+            delete result.error;
+          }
+        }
+        if (result.status === 'failed') failed = true;
       }
       if (warnings.length) result.warning = warnings.join(' · ');
       result.durationMs = Date.now() - t0;
@@ -830,6 +914,17 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
       await persistRun(sessionId, run);
       broadcast({ type: 'replay:progress', sessionId, run });
       if (s.replayStepDelayMs) await sleep(s.replayStepDelayMs);
+    }
+    } catch (e) {
+      // never lose a run: record the crash, fail the current step, mark the rest not run
+      run.error = e.message || String(e);
+      const done = new Set(run.results.map((r) => r.stepId));
+      let first = true;
+      steps.forEach((st, i) => {
+        if (done.has(st.id)) return;
+        run.results.push(first ? { stepId: st.id, index: i, action: st.action, status: 'failed', error: run.error } : { stepId: st.id, index: i, action: st.action, status: 'not-run' });
+        first = false;
+      });
     }
 
     run.endedAt = Date.now();
@@ -842,6 +937,7 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
     });
     Object.assign(run, { status: report.status, report });
     await persistRun(sessionId, run);
+    await saveTestResult(sessionId, run);
 
     state = {
       ...structuredClone(EMPTY_STATE),
@@ -857,6 +953,29 @@ async function startReplay({ sessionId, tabId, data, excludeStepIds = [] }) {
   })();
 
   return publicState();
+}
+
+/** Pass/fail record for the test case, kept on the scenario (newest first, last 50). */
+async function saveTestResult(sessionId, run) {
+  const session = await db.getSession(sessionId);
+  if (!session) return;
+  const count = (st) => run.results.filter((r) => r.status === st).length;
+  const firstFail = run.results.find((r) => r.status === 'failed');
+  const entry = {
+    runId: run.id,
+    at: run.endedAt,
+    result: run.status === 'passed' || run.status === 'warning' ? 'PASS' : run.status === 'cancelled' ? 'CANCELLED' : 'FAIL',
+    passed: count('passed'),
+    failed: count('failed'),
+    skipped: count('skipped'),
+    notRun: count('not-run'),
+    total: run.results.length,
+    durationMs: run.endedAt - run.startedAt,
+    failure: firstFail ? { step: firstFail.index + 1, action: firstFail.action, error: firstFail.error } : null,
+    downloads: run.results.filter((r) => r.download).map((r) => r.download.filename),
+  };
+  session.testResults = [entry, ...(session.testResults || [])].slice(0, 50);
+  await db.putSession(session);
 }
 
 async function persistRun(sessionId, run) {

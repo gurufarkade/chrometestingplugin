@@ -12,6 +12,26 @@ import { formatBody, highlight } from '../shared/body-format.js';
 
 const $ = (id) => document.getElementById(id);
 
+// ------------------------------------------------------------------ colour theme (per viewer)
+const THEMES = ['auto', 'graphite', 'paper', 'ocean', 'forest', 'lavender', 'contrast'];
+function applyTheme(t) {
+  if (!THEMES.includes(t)) t = 'auto';
+  if (t === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t;
+  $('themeSel').value = t;
+}
+let savedTheme = 'auto';
+try {
+  savedTheme = localStorage.getItem('qa.theme') || 'auto';
+} catch {}
+applyTheme(savedTheme);
+$('themeSel').addEventListener('change', () => {
+  applyTheme($('themeSel').value);
+  try {
+    localStorage.setItem('qa.theme', $('themeSel').value);
+  } catch {}
+});
+
 /** DOM builder — captured data only ever goes through textContent. */
 function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
@@ -820,7 +840,52 @@ $('dataDialog').addEventListener('close', async () => {
 
 // ================================================================== runs, console, evidence
 
+/** Test case pass/fail history (one row per rerun), exportable as CSV. */
+function testResultsPanel() {
+  const rows = cur.session.testResults || [];
+  if (!rows.length) return null;
+  const pass = rows.filter((r) => r.result === 'PASS').length;
+  const csv = () => {
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const head = ['Test case', 'Run at', 'Result', 'Passed', 'Failed', 'Not run', 'Total steps', 'Duration (s)', 'Failed step', 'Failure reason', 'Downloads'];
+    const lines = rows.map((r) => [cur.session.name, new Date(r.at).toISOString(), r.result, r.passed, r.failed, r.notRun, r.total, (r.durationMs / 1000).toFixed(1), r.failure?.step ?? '', r.failure?.error ?? '', (r.downloads || []).join('; ')].map(q).join(','));
+    download({ filename: `${slugify(cur.session.name)}-results.csv`, mime: 'text/csv', content: [head.map(q).join(','), ...lines].join('\n') });
+  };
+  return h(
+    'section',
+    { class: 'panel' },
+    h('header', { class: 'panel-head' }, h('h3', { text: 'Test results' }), h('span', { class: 'dim', text: `${pass} pass · ${rows.length - pass} fail of ${rows.length} run${rows.length === 1 ? '' : 's'}` }), h('span', { class: 'grow' }), h('button', { class: 'btn sm', text: 'Export CSV', onclick: csv })),
+    h(
+      'div',
+      { style: { overflow: 'auto' } },
+      h(
+        'table',
+        { class: 'rtable' },
+        h('thead', {}, h('tr', {}, ['Run at', 'Result', 'Passed', 'Failed', 'Not run', 'Duration', 'Failure'].map((t) => h('th', { text: t })))),
+        h(
+          'tbody',
+          {},
+          rows.map((r) =>
+            h(
+              'tr',
+              {},
+              h('td', { class: 'mono', text: fmtDate(r.at) }),
+              h('td', {}, h('span', { class: `chip ${r.result === 'PASS' ? 'passed' : r.result === 'FAIL' ? 'failed' : 'cancelled'}`, text: r.result })),
+              h('td', { class: 'mono', text: r.passed }),
+              h('td', { class: 'mono', text: r.failed }),
+              h('td', { class: 'mono', text: r.notRun }),
+              h('td', { class: 'mono', text: fmtMs(r.durationMs) }),
+              h('td', { class: 'dim', text: r.failure ? `Step ${r.failure.step} (${r.failure.action}): ${r.failure.error || ''}` : '—' }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 function viewRuns(host) {
+  host.append(testResultsPanel() || '');
   const runs = [...cur.runs].reverse();
   if (!runs.length) return host.append(h('div', { class: 'panel panel-body dim', text: 'No replays yet. Press “Replay…” to re-execute this scenario and compare UI, expected results and APIs against the recording.' }));
   const stepById = new Map(cur.scenario.steps.map((s) => [s.id, s]));
@@ -840,7 +905,7 @@ function viewRuns(host) {
           h('td', { class: `r-${r.status}`, text: r.status }),
           h('td', { text: st?.description || r.action }),
           h('td', { class: 'mono', text: fmtMs(r.durationMs) }),
-          h('td', { class: 'dim', text: [r.error, r.warning, r.usedSelector ? `via ${r.usedSelector.type}` : null].filter(Boolean).join(' · ') }),
+          h('td', { class: 'dim', text: [r.error, r.warning, r.download ? `⬇ ${r.download.filename} (${r.download.state})` : null, r.usedSelector ? `via ${r.usedSelector.type}` : null].filter(Boolean).join(' · ') }),
           h('td', {}, shot ? h('img', { class: 'mini', src: shot.dataUrl, alt: 'Replay screenshot', onclick: () => lightbox(shot, `Run step ${st?.n} — ${r.status}`) }) : null),
         ),
       );
